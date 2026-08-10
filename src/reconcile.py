@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""
+Reconciliation engine for the Northstar Facility Services demo.
+
+Joins three independently-sourced exports (invoices, payments, operations
+tracker) that are supposed to agree, and reports every place they don't:
+duplicates, missing counterparts, amount/date mismatches, and identifier
+typos that survive normalization.
+
+Usage: python3 src/reconcile.py
+Reads from ../fixtures/*.csv, writes ../output/reconciliation_summary.csv
+and ../output/exceptions.csv.
+"""
+import csv
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from normalize import normalize_id, parse_amount, parse_date, edit_distance_le
+from classify import classify
+
+ROOT = Path(__file__).parent.parent
+FIXTURES = ROOT / "fixtures"
+OUTPUT = ROOT / "output"
+
+
+def load(name):
+    with open(FIXTURES / name, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def reconcile(invoices, payments, ops):
+    exceptions = []
+
+    # --- duplicate invoice IDs ---
+    by_inv_id = defaultdict(list)
+    for row in invoices:
+        by_inv_id[normalize_id(row["invoice_id"])].append(row)
+    for norm_id, rows in by_inv_id.items():
+        if len(rows) > 1:
+            exceptions.append(classify("duplicate_invoice", invoice_id=rows[0]["invoice_id"]))
+
+    invoice_index = {normalize_id(r["invoice_id"]): r for r in invoices}  # first occurrence wins for matching
+    ops_by_project = {normalize_id(r["project_id"]): r for r in ops}
+
+    payment_refs_seen = set()
+
+    # --- payments: existence, amount, date ---
+    for pay in payments:
+        inv_key = normalize_id(pay["invoice_reference"])
+        payment_refs_seen.add(inv_key)
+        inv = invoice_index.get(inv_key)
+        if inv is None:
+            exceptions.append(classify("payment_without_invoice",
+                                        invoice_id=pay["invoice_reference"], payment_id=pay["payment_id"]))
+            continue
+
+        inv_amt, pay_amt = parse_amount(inv["amount"]), parse_amount(pay["amount"])
+        if inv_amt is not None and pay_amt is not None:
+            if pay_amt < inv_amt - 0.01:
+                exceptions.append(classify("partial_payment", invoice_id=inv["invoice_id"], payment_id=pay["payment_id"]))
+            elif pay_amt > inv_amt + 0.01:
+                exceptions.append(classify("overpayment", invoice_id=inv["invoice_id"], payment_id=pay["payment_id"]))
+
+        inv_date, pay_date = parse_date(inv["invoice_date"]), parse_date(pay["payment_date"])
+        if inv_date and pay_date and (pay_date - inv_date).days > 90:
+            exceptions.append(classify("date_out_of_window", invoice_id=inv["invoice_id"], payment_id=pay["payment_id"]))
+
+    # --- invoices: blank ids, missing payment, missing from ops, ops cross-checks ---
+    for inv in invoices:
+        if not inv["customer_id"].strip() or not inv["invoice_id"].strip():
+            exceptions.append(classify("blank_identifier", invoice_id=inv["invoice_id"] or "(blank)"))
+            continue  # a blank identifier makes further joins unreliable -- report and move on
+
+        inv_key = normalize_id(inv["invoice_id"])
+        if inv_key not in payment_refs_seen:
+            exceptions.append(classify("missing_payment", invoice_id=inv["invoice_id"]))
+
+        proj_key = normalize_id(inv["project_id"])
+        op = ops_by_project.get(proj_key)
+        if op is None:
+            exceptions.append(classify("missing_from_operations", invoice_id=inv["invoice_id"]))
+            continue
+
+        if op["billing_status"].strip().lower() == "cancelled":
+            exceptions.append(classify("cancelled_still_billed", invoice_id=inv["invoice_id"], work_order=op["work_order"]))
+
+        inv_amt, op_amt = parse_amount(inv["amount"]), parse_amount(op["approved_amount"])
+        if inv_amt is not None and op_amt is not None and abs(inv_amt - op_amt) > 0.01:
+            exceptions.append(classify("amount_mismatch", invoice_id=inv["invoice_id"], work_order=op["work_order"]))
+
+        if normalize_id(inv["customer_id"]) != normalize_id(op["customer_id"]) and \
+                edit_distance_le(normalize_id(inv["customer_id"]), normalize_id(op["customer_id"])):
+            exceptions.append(classify("id_typo", invoice_id=inv["invoice_id"], work_order=op["work_order"]))
+
+    return exceptions
+
+
+def write_outputs(exceptions, invoices, payments, ops):
+    OUTPUT.mkdir(exist_ok=True)
+    matched = len(invoices) - len({e["invoice_id"] for e in exceptions if "invoice_id" in e})
+
+    with open(OUTPUT / "reconciliation_summary.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["metric", "value"])
+        w.writerow(["invoices_total", len(invoices)])
+        w.writerow(["payments_total", len(payments)])
+        w.writerow(["operations_rows_total", len(ops)])
+        w.writerow(["exceptions_found", len(exceptions)])
+        w.writerow(["invoices_with_no_exception", matched])
+
+    with open(OUTPUT / "exceptions.csv", "w", newline="") as f:
+        fields = ["type", "severity", "invoice_id", "payment_id", "work_order", "explanation", "suggested_action"]
+        w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        w.writeheader()
+        for e in sorted(exceptions, key=lambda x: (x["severity"] != "High", x["severity"] != "Medium", x["type"])):
+            w.writerow(e)
+
+    return exceptions
+
+
+if __name__ == "__main__":
+    invoices, payments, ops = load("invoices.csv"), load("payments.csv"), load("operations_tracker.csv")
+    exceptions = reconcile(invoices, payments, ops)
+    write_outputs(exceptions, invoices, payments, ops)
+    print(f"Reconciled {len(invoices)} invoices / {len(payments)} payments / {len(ops)} operations rows.")
+    print(f"Found {len(exceptions)} exceptions -> output/exceptions.csv")
